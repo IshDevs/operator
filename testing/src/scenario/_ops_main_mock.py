@@ -25,9 +25,11 @@ from .errors import BadOwnerPath, NoObserverError
 from .logger import logger as scenario_logger
 from .mocking import _MockModelBackend
 from .state import (
+    _PEER_APP_PLACEHOLDER,
     CharmType,
     Container,
     DeferredEvent,
+    PeerRelation,
     RelationBase,
     Secret,
     Storage,
@@ -96,18 +98,45 @@ class UnitStateDB:
 
         return deferred
 
-    def apply_state(self, state: State):
+    @staticmethod
+    def _complete_snapshot_data(
+        event: DeferredEvent, state: State, context: Context[Any]
+    ) -> dict[Any, Any]:
+        """Return the event's snapshot data, with the parts that depend on the context.
+
+        :meth:`Event.deferred` can't know the name of the app or where the storage is
+        mounted, so an event that it created is missing those.
+        """
+        data = dict(event.snapshot_data)
+        if data.get('app_name') == _PEER_APP_PLACEHOLDER and any(
+            isinstance(relation, PeerRelation) and relation.id == data.get('relation_id')
+            for relation in state.relations
+        ):
+            data['app_name'] = context.app_name
+            for key in ('unit_name', 'departing_unit'):
+                if key in data:
+                    unit_id = data[key].rpartition('/')[-1]
+                    data[key] = f'{context.app_name}/{unit_id}'
+        if 'storage_location' not in data:
+            storage_key = (data.get('storage_name'), data.get('storage_index'))
+            for storage in state.storages:
+                if (storage.name, storage.index) == storage_key:
+                    data['storage_location'] = str(storage.get_filesystem(context))
+        return data
+
+    def apply_state(self, state: State, context: Context[Any]):
         """Add DeferredEvent and StoredState from this State instance to the storage."""
         db = self._db
         for event in state.deferred:
             db.save_notice(event.handle_path, event.owner, event.observer)
+            snapshot_data = self._complete_snapshot_data(event, state, context)
             try:
-                marshal.dumps(event.snapshot_data)
+                marshal.dumps(snapshot_data)
             except ValueError as e:
                 raise ValueError(
                     f'unable to save the data for {event}, it must contain only simple types.',
                 ) from e
-            db.save_snapshot(event.handle_path, event.snapshot_data)
+            db.save_snapshot(event.handle_path, snapshot_data)
 
         for stored_state in state.stored_states:
             db.save_snapshot(stored_state._handle_path, stored_state.content)
@@ -224,7 +253,7 @@ class Ops(_Manager, Generic[CharmType]):
         storage = ops.storage.SQLiteStorage(':memory:')
         logger.info('Copying input state to storage.')
         self.store = UnitStateDB(storage)
-        self.store.apply_state(self.state)
+        self.store.apply_state(self.state, self.context)
         return storage
 
     def _get_event_to_emit(self, event_name: str):
