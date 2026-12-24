@@ -2438,6 +2438,11 @@ class _CharmSpec(Generic[_CharmTypeCo]):
         )
 
 
+# The app name that Event.deferred() gives a peer relation event, until the event is
+# used with a Context and the real name is known.
+_PEER_APP_PLACEHOLDER = 'local'
+
+
 @dataclasses.dataclass(frozen=True)
 class DeferredEvent:
     """An event that has been deferred to run prior to the next Juju event.
@@ -2771,9 +2776,9 @@ class Event:
             assert self._relation is not None
             relation = self._relation
             if isinstance(relation, PeerRelation):
-                # FIXME: relation.unit for peers should point to <this unit>, but we
-                #  don't have access to the local app name in this context.
-                remote_app = 'local'
+                # The app is this charm's own app, but its name isn't known until the
+                # event is used with a Context, so it's filled in at that point.
+                remote_app = _PEER_APP_PLACEHOLDER
             elif isinstance(relation, (Relation, SubordinateRelation)):
                 remote_app = relation.remote_app_name
             else:
@@ -2801,11 +2806,12 @@ class Event:
         elif self._is_storage_event:
             # Enforced by the consistency checker, but for type checkers:
             assert self._storage is not None
+            # The storage location isn't known until the event is used with a Context,
+            # so it's filled in at that point.
             snapshot_data.update(
                 {
                     'storage_name': self._storage.name,
                     'storage_index': self._storage.index,
-                    # "storage_location": str(self._storage.get_filesystem(self._context)),
                 },
             )
 
