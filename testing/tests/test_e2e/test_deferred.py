@@ -8,7 +8,7 @@ from collections.abc import Mapping
 
 import pytest
 from scenario import Context
-from scenario.state import Container, Event, Relation, State
+from scenario.state import Container, Event, PeerRelation, Relation, State, Storage
 
 import ops
 
@@ -271,6 +271,100 @@ def test_deferred_workload_event_hyphenated_container_name():
         'update_status',
     ]
     assert not state_out.deferred
+
+
+@pytest.mark.parametrize('app_name', [None, 'renamed'])
+def test_deferred_peer_relation_event(app_name: str | None):
+    """A deferred peer relation event must refer to the charm's own app."""
+    captured: list[ops.RelationDepartedEvent] = []
+    app_data: list[dict[str, str]] = []
+
+    class PeerCharm(ops.CharmBase):
+        def __init__(self, framework: ops.Framework):
+            super().__init__(framework)
+            framework.observe(self.on['peer'].relation_departed, self._on_departed)
+
+        def _on_departed(self, event: ops.RelationDepartedEvent):
+            captured.append(event)
+            app_data.append(dict(event.relation.data[event.app]))
+
+    ctx = Context(
+        PeerCharm,
+        meta={'name': 'my-charm', 'peers': {'peer': {'interface': 'bar'}}},
+        app_name=app_name,
+    )
+    relation = PeerRelation('peer', local_app_data={'foo': 'bar'}, peers_data={1: {}})
+    deferred = ctx.on.relation_departed(relation, remote_unit=1).deferred(PeerCharm._on_departed)
+    snapshot_data = dict(deferred.snapshot_data)
+    ctx.run(ctx.on.update_status(), State(leader=True, relations={relation}, deferred=[deferred]))
+
+    (event,) = captured
+    expected = app_name or 'my-charm'
+    assert event.app.name == expected
+    assert event.unit.name == f'{expected}/1'
+    assert event.departing_unit is not None
+    assert event.departing_unit.name == f'{expected}/1'
+    assert app_data == [{'foo': 'bar'}]
+    # The input state isn't changed.
+    assert deferred.snapshot_data == snapshot_data
+
+
+def test_deferred_relation_event_remote_app_named_local():
+    """A remote app that's really called 'local' keeps its name."""
+    captured: list[ops.RelationChangedEvent] = []
+
+    class MyCharm(ops.CharmBase):
+        def __init__(self, framework: ops.Framework):
+            super().__init__(framework)
+            framework.observe(self.on['foo'].relation_changed, self._on_changed)
+
+        def _on_changed(self, event: ops.RelationChangedEvent):
+            captured.append(event)
+
+    ctx = Context(MyCharm, meta={'name': 'my-charm', 'requires': {'foo': {'interface': 'bar'}}})
+    relation = Relation('foo', remote_app_name='local')
+    deferred = ctx.on.relation_changed(relation, remote_unit=0).deferred(MyCharm._on_changed)
+    ctx.run(ctx.on.update_status(), State(relations={relation}, deferred=[deferred]))
+
+    (event,) = captured
+    assert event.app.name == 'local'
+    assert event.unit is not None
+    assert event.unit.name == 'local/0'
+
+
+@pytest.mark.parametrize('event_name', ['storage_attached', 'storage_detaching'])
+def test_deferred_storage_event(event_name: str):
+    """A deferred storage event must be re-emitted with the storage's location."""
+    captured: list[tuple[str, int, str]] = []
+
+    class StorageCharm(ops.CharmBase):
+        def __init__(self, framework: ops.Framework):
+            super().__init__(framework)
+            framework.observe(self.on['data'].storage_attached, self._on_storage)
+            framework.observe(self.on['data'].storage_detaching, self._on_storage)
+
+        def _on_storage(self, event: ops.StorageEvent):
+            contents = (event.storage.location / 'file.txt').read_text()
+            captured.append((event.storage.name, event.storage.index, contents))
+
+    ctx = Context(
+        StorageCharm,
+        meta={
+            'name': 'my-charm',
+            'storage': {'data': {'type': 'filesystem', 'multiple': {'range': '0-'}}},
+        },
+    )
+    # Use the second storage, to check that the index is respected.
+    storages = [Storage('data'), Storage('data')]
+    (storages[1].get_filesystem(ctx) / 'file.txt').write_text('hello')
+    deferred = getattr(ctx.on, event_name)(storages[1]).deferred(StorageCharm._on_storage)
+    snapshot_data = dict(deferred.snapshot_data)
+    state_out = ctx.run(ctx.on.update_status(), State(storages=storages, deferred=[deferred]))
+
+    assert captured == [('data', storages[1].index, 'hello')]
+    assert not state_out.deferred
+    # The input state isn't changed.
+    assert deferred.snapshot_data == snapshot_data
 
 
 def test_defer_reemit_lifecycle_event(mycharm: type[ops.CharmBase]):
